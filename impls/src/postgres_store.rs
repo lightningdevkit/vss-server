@@ -661,6 +661,13 @@ where
 		let key_prefix = request.key_prefix.as_deref().unwrap_or_default();
 		let page_token = &request.page_token;
 		let page_size = request.page_size.unwrap_or(i32::MAX);
+		// AIP-158: a negative page size is invalid. Reject it before it becomes a SQL LIMIT.
+		// `page_size` of 0 remains valid and means the server chooses the page size.
+		if page_size < 0 {
+			return Err(VssError::InvalidRequestError(
+				"page_size must be greater than or equal to 0".to_string(),
+			));
+		}
 
 		// Only fetch global_version for first page.
 		// Fetch global_version before fetching any key_versions to ensure that,
@@ -1051,6 +1058,44 @@ mod tests {
 			assert!(resp.key_versions.is_empty());
 			assert_eq!(resp.global_version, Some(3));
 			assert_eq!(resp.next_page_token.filter(|t| !t.is_empty()), None);
+		}
+
+		drop_database(POSTGRES_ENDPOINT, DEFAULT_DB, vss_db, NoTls).await.unwrap();
+	}
+
+	#[tokio::test]
+	async fn list_rejects_negative_page_size() {
+		let vss_db = "list_rejects_negative_page_size";
+		let _ = drop_database(POSTGRES_ENDPOINT, DEFAULT_DB, vss_db, NoTls).await;
+
+		{
+			let store =
+				PostgresPlaintextBackend::new(POSTGRES_ENDPOINT, DEFAULT_DB, vss_db).await.unwrap();
+			let (start, end) = store.migrate_vss_database(MIGRATIONS).await.unwrap();
+			assert_eq!(start, MIGRATIONS_START);
+			assert_eq!(end, MIGRATIONS_END);
+
+			put_test_key(&store, "token", "store", "k0", Some(0)).await;
+
+			for page_size in [Some(-1), Some(i32::MIN)] {
+				let result = store
+					.list_key_versions(
+						"token".to_string(),
+						ListKeyVersionsRequest {
+							store_id: "store".to_string(),
+							page_token: None,
+							page_size,
+							key_prefix: None,
+						},
+					)
+					.await;
+				match result {
+					Err(api::error::VssError::InvalidRequestError(_)) => {},
+					other => panic!(
+						"page_size={page_size:?} should be rejected as an invalid request, got {other:?}"
+					),
+				}
+			}
 		}
 
 		drop_database(POSTGRES_ENDPOINT, DEFAULT_DB, vss_db, NoTls).await.unwrap();
