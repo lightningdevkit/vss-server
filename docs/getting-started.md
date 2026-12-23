@@ -26,16 +26,24 @@ cargo build --release --no-default-features --features sigs
 
 ## Quick Start with Docker PostgreSQL
 
-Start only the PostgreSQL service from the included Compose file:
+The Compose file is for local development. It publishes PostgreSQL on the host
+loopback interface only, and it does not ship a database password. Generate one
+and export it before starting Compose:
 
 ```bash
+export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
 docker compose up -d postgres
 cargo build --release
-cargo run -- server/vss-server-config.toml
+VSS_PSQL_PASSWORD="$POSTGRES_PASSWORD" cargo run -- server/vss-server-config.toml
 ```
 
-The sample config connects to `postgres:postgres@127.0.0.1:5432`, creates the `vss` database if it
-does not exist, and runs schema migrations on startup. The VSS endpoint is
+PostgreSQL listens on `127.0.0.1:5432`. The sample config uses the `postgres`
+user; `VSS_PSQL_PASSWORD` overrides the sample password so it matches the
+Compose secret. The server creates the `vss` database if it does not exist, and
+runs schema migrations on startup. PostgreSQL applies `POSTGRES_PASSWORD` only
+when it first creates the data volume. If `postgres-data` was created earlier
+with the old default password, remove that volume before starting with a new
+secret. The VSS endpoint is
 `http://localhost:8080/vss`; `/metrics` is available without VSS authentication:
 
 ```bash
@@ -47,7 +55,8 @@ config does not include a JWT key. VSS API requests still need a valid `Authoriz
 exercise VSS API endpoints without auth headers in a local-only environment, use
 [Local No-Auth Mode](#local-no-auth-mode).
 
-To run both PostgreSQL and the server in containers:
+To run both PostgreSQL and the server in containers, keep `POSTGRES_PASSWORD`
+set. Compose passes that value to PostgreSQL and to the server:
 
 ```bash
 docker compose up --build
