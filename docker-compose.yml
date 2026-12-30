@@ -1,3 +1,7 @@
+# Local development only. Do not use this file as a production deployment.
+# PostgreSQL is published on the host loopback interface so a local `cargo run`
+# can reach it, and it is not reachable from other machines. Set
+# POSTGRES_PASSWORD to a generated secret before starting Compose.
 services:
   vss-server:
     build:
@@ -8,6 +12,7 @@ services:
     environment:
       VSS_BIND_ADDRESS: 0.0.0.0:8080
       VSS_PSQL_ADDRESS: postgres:5432
+      VSS_PSQL_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
     depends_on:
       postgres:
         condition: service_healthy
@@ -19,11 +24,12 @@ services:
     environment:
       POSTGRES_DB: postgres
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     ports:
-      - "5432:5432"
+      # Loopback only. "5432:5432" would publish the database on every interface.
+      - "127.0.0.1:5432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
       interval: 5s
