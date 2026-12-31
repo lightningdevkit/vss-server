@@ -12,8 +12,9 @@ use chrono::Utc;
 use std::cmp::min;
 use std::io::{self, Error, ErrorKind};
 use tokio::sync::Mutex;
+use tokio_postgres::config::TargetSessionAttrs;
 use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
-use tokio_postgres::{Client, NoTls, Socket, Transaction, error};
+use tokio_postgres::{Client, Config, NoTls, SimpleQueryMessage, Socket, Transaction, error};
 
 use log::{debug, info, warn};
 
@@ -120,7 +121,7 @@ where
 	}
 
 	async fn ensure_connected(&self, client: &mut Client) -> Result<(), Error> {
-		if client.is_closed() || client.check_connection().await.is_err() {
+		if client.is_closed() || !is_writable(client).await {
 			debug!("Rotating connection to the postgres database");
 			let new_client =
 				make_db_connection(&self.endpoint, &self.db_name, self.tls.clone()).await?;
@@ -148,6 +149,20 @@ pub type PostgresPlaintextBackend = PostgresBackend<NoTls>;
 #[cfg(feature = "postgres-native-tls")]
 pub type PostgresTlsBackend = PostgresBackend<postgres_native_tls::MakeTlsConnector>;
 
+/// Returns whether the connection is alive and the server at the other end accepts writes.
+///
+/// After a failover, the previous writer can come back as a read-only replica. A connection to it is
+/// healthy, but every write fails, so it has to be replaced just like a broken one.
+async fn is_writable(client: &Client) -> bool {
+	match client.simple_query("SHOW transaction_read_only").await {
+		Ok(messages) => messages.iter().any(|message| match message {
+			SimpleQueryMessage::Row(row) => row.try_get(0).ok().flatten() == Some("off"),
+			_ => false,
+		}),
+		Err(_) => false,
+	}
+}
+
 async fn make_db_connection<T>(
 	postgres_endpoint: &str, db_name: &str, tls: T,
 ) -> Result<Client, Error>
@@ -158,7 +173,13 @@ where
 	<<T as MakeTlsConnect<Socket>>::TlsConnect as TlsConnect<Socket>>::Future: Send,
 {
 	let dsn = format!("{}/{}", postgres_endpoint, db_name);
-	let (client, connection) = tokio_postgres::connect(&dsn, tls)
+	let mut config: Config = dsn
+		.parse()
+		.map_err(|e| Error::new(ErrorKind::Other, format!("Invalid connection settings: {}", e)))?;
+	// Refuse a read-only replica, which the endpoint can still resolve to right after a failover.
+	config.target_session_attrs(TargetSessionAttrs::ReadWrite);
+	let (client, connection) = config
+		.connect(tls)
 		.await
 		.map_err(|e| Error::new(ErrorKind::Other, format!("Connection error: {}", e)))?;
 	// Connection must be driven on a separate task, and will resolve when the client is dropped
@@ -828,6 +849,29 @@ mod tests {
 				PostgresPlaintextBackend::new(POSTGRES_ENDPOINT, DEFAULT_DB, vss_db).await.unwrap();
 			let _ = store.migrate_vss_database(MIGRATIONS).await.unwrap();
 		};
+	}
+
+	#[tokio::test]
+	async fn replaces_read_only_connections() {
+		let vss_db = "replaces_read_only_connections";
+		let _ = drop_database(POSTGRES_ENDPOINT, DEFAULT_DB, vss_db, NoTls).await;
+
+		{
+			let store =
+				PostgresPlaintextBackend::new(POSTGRES_ENDPOINT, DEFAULT_DB, vss_db).await.unwrap();
+			store.migrate_vss_database(MIGRATIONS).await.unwrap();
+
+			// Put every pooled connection in the state of a connection to a demoted writer: alive,
+			// but refusing writes.
+			for conn in &store.pool.connections {
+				let conn = conn.lock().await;
+				conn.batch_execute("SET default_transaction_read_only = on").await.unwrap();
+			}
+
+			put_test_key(&store, "token", "store", "k1", None).await;
+		}
+
+		drop_database(POSTGRES_ENDPOINT, DEFAULT_DB, vss_db, NoTls).await.unwrap();
 	}
 
 	#[tokio::test]
