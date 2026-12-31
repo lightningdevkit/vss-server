@@ -11,9 +11,13 @@ use bytes::Bytes;
 use chrono::Utc;
 use std::cmp::min;
 use std::io::{self, Error, ErrorKind};
-use tokio::sync::Mutex;
+use std::time::Duration;
+use tokio::sync::{MappedMutexGuard, Mutex, MutexGuard};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tokio_postgres::config::TargetSessionAttrs;
 use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
-use tokio_postgres::{Client, NoTls, Socket, Transaction, error};
+use tokio_postgres::{Client, Config, NoTls, SimpleQueryMessage, Socket, Transaction, error};
 
 use log::{debug, info, warn};
 
@@ -65,8 +69,24 @@ pub const MAX_PUT_REQUEST_ITEM_COUNT: usize = 1000;
 
 const POOL_SIZE: usize = 10;
 
+/// The maximum time to establish a connection to the database, including TLS and authentication.
+const DB_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The maximum time for the TCP handshake with one address. It is shorter than
+/// [`DB_CONNECT_TIMEOUT`] to leave time for the next address, if the endpoint has several.
+const DB_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The maximum time to wait for a pooled connection to confirm that it is usable.
+const DB_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct DbConnection {
+	client: Client,
+	/// The task that drives the connection. It owns the socket.
+	driver: JoinHandle<()>,
+}
+
 struct SmallPool<T> {
-	connections: [Mutex<Client>; POOL_SIZE],
+	connections: [Mutex<DbConnection>; POOL_SIZE],
 	endpoint: String,
 	db_name: String,
 	tls: T,
@@ -102,7 +122,7 @@ where
 		Ok(pool)
 	}
 
-	async fn get(&self) -> Result<tokio::sync::MutexGuard<'_, Client>, Error> {
+	async fn get(&self) -> Result<MappedMutexGuard<'_, Client>, Error> {
 		let mut conn = tokio::select! {
 			conn_0 = self.connections[0].lock() => conn_0,
 			conn_1 = self.connections[1].lock() => conn_1,
@@ -116,15 +136,17 @@ where
 			conn_9 = self.connections[9].lock() => conn_9,
 		};
 		self.ensure_connected(&mut conn).await?;
-		Ok(conn)
+		Ok(MutexGuard::map(conn, |conn| &mut conn.client))
 	}
 
-	async fn ensure_connected(&self, client: &mut Client) -> Result<(), Error> {
-		if client.is_closed() || client.check_connection().await.is_err() {
+	async fn ensure_connected(&self, conn: &mut DbConnection) -> Result<(), Error> {
+		if conn.client.is_closed() || !is_writable(&conn.client).await {
 			debug!("Rotating connection to the postgres database");
-			let new_client =
-				make_db_connection(&self.endpoint, &self.db_name, self.tls.clone()).await?;
-			*client = new_client;
+			// Dropping the client isn't enough: the driver first waits for the pending responses,
+			// which may never come. This also closes the client, so if reconnecting fails, the next
+			// caller reconnects right away instead of waiting for this connection again.
+			conn.driver.abort();
+			*conn = make_db_connection(&self.endpoint, &self.db_name, self.tls.clone()).await?;
 		}
 		Ok(())
 	}
@@ -148,9 +170,23 @@ pub type PostgresPlaintextBackend = PostgresBackend<NoTls>;
 #[cfg(feature = "postgres-native-tls")]
 pub type PostgresTlsBackend = PostgresBackend<postgres_native_tls::MakeTlsConnector>;
 
+/// Returns whether the connection is alive and the server at the other end accepts writes.
+///
+/// After a failover, the previous writer can come back as a read-only replica. A connection to it is
+/// healthy, but every write fails, so it has to be replaced just like a broken one.
+async fn is_writable(client: &Client) -> bool {
+	match timeout(DB_CHECK_TIMEOUT, client.simple_query("SHOW transaction_read_only")).await {
+		Ok(Ok(messages)) => messages.iter().any(|message| match message {
+			SimpleQueryMessage::Row(row) => row.try_get(0).ok().flatten() == Some("off"),
+			_ => false,
+		}),
+		Ok(Err(_)) | Err(_) => false,
+	}
+}
+
 async fn make_db_connection<T>(
 	postgres_endpoint: &str, db_name: &str, tls: T,
-) -> Result<Client, Error>
+) -> Result<DbConnection, Error>
 where
 	T: MakeTlsConnect<Socket> + Clone + Send + Sync + 'static,
 	T::Stream: Send + Sync,
@@ -158,16 +194,25 @@ where
 	<<T as MakeTlsConnect<Socket>>::TlsConnect as TlsConnect<Socket>>::Future: Send,
 {
 	let dsn = format!("{}/{}", postgres_endpoint, db_name);
-	let (client, connection) = tokio_postgres::connect(&dsn, tls)
+	let mut config: Config = dsn
+		.parse()
+		.map_err(|e| Error::new(ErrorKind::Other, format!("Invalid connection settings: {}", e)))?;
+	// Refuse a read-only replica, which the endpoint can still resolve to right after a failover.
+	config.target_session_attrs(TargetSessionAttrs::ReadWrite);
+	// This only covers the TCP handshake, so also put a limit on the whole attempt.
+	config.connect_timeout(DB_TCP_CONNECT_TIMEOUT);
+	let (client, connection) = timeout(DB_CONNECT_TIMEOUT, config.connect(tls))
 		.await
+		.map_err(|_| Error::new(ErrorKind::TimedOut, "Connection error: timed out"))?
 		.map_err(|e| Error::new(ErrorKind::Other, format!("Connection error: {}", e)))?;
-	// Connection must be driven on a separate task, and will resolve when the client is dropped
-	tokio::spawn(async move {
+	// Connection must be driven on a separate task, and will resolve when the client is dropped and
+	// all its pending responses have arrived
+	let driver = tokio::spawn(async move {
 		if let Err(e) = connection.await {
 			warn!("Connection error: {}", e);
 		}
 	});
-	Ok(client)
+	Ok(DbConnection { client, driver })
 }
 
 async fn create_database<T>(
@@ -179,7 +224,7 @@ where
 	T::TlsConnect: Send,
 	<<T as MakeTlsConnect<Socket>>::TlsConnect as TlsConnect<Socket>>::Future: Send,
 {
-	let client = make_db_connection(postgres_endpoint, default_db, tls).await?;
+	let client = make_db_connection(postgres_endpoint, default_db, tls).await?.client;
 
 	let num_rows = client.execute(CHECK_DB_STMT, &[&db_name]).await.map_err(|e| {
 		Error::new(
@@ -208,7 +253,7 @@ where
 	T::TlsConnect: Send,
 	<<T as MakeTlsConnect<Socket>>::TlsConnect as TlsConnect<Socket>>::Future: Send,
 {
-	let client = make_db_connection(postgres_endpoint, default_db, tls).await?;
+	let client = make_db_connection(postgres_endpoint, default_db, tls).await?.client;
 
 	let drop_database_statement = format!("{} {};", DROP_DB_CMD, db_name);
 	let num_rows = client.execute(&drop_database_statement, &[]).await.map_err(|e| {
@@ -745,7 +790,10 @@ where
 
 #[cfg(test)]
 mod tests {
-	use super::{DUMMY_MIGRATION, MIGRATIONS, decode_page_token, drop_database, encode_page_token};
+	use super::{
+		DUMMY_MIGRATION, MIGRATIONS, decode_page_token, drop_database, encode_page_token,
+		make_db_connection,
+	};
 	use crate::postgres_store::PostgresPlaintextBackend;
 	use api::define_kv_store_tests;
 	use api::kv_store::KvStore;
@@ -754,7 +802,9 @@ mod tests {
 	};
 
 	use bytes::Bytes;
+	use std::time::Duration;
 	use tokio::sync::OnceCell;
+	use tokio::time::timeout;
 	use tokio_postgres::NoTls;
 
 	const POSTGRES_ENDPOINT: &str = "postgresql://postgres:postgres@localhost:5432";
@@ -828,6 +878,62 @@ mod tests {
 				PostgresPlaintextBackend::new(POSTGRES_ENDPOINT, DEFAULT_DB, vss_db).await.unwrap();
 			let _ = store.migrate_vss_database(MIGRATIONS).await.unwrap();
 		};
+	}
+
+	#[tokio::test]
+	async fn replaces_read_only_connections() {
+		let vss_db = "replaces_read_only_connections";
+		let _ = drop_database(POSTGRES_ENDPOINT, DEFAULT_DB, vss_db, NoTls).await;
+
+		{
+			let store =
+				PostgresPlaintextBackend::new(POSTGRES_ENDPOINT, DEFAULT_DB, vss_db).await.unwrap();
+			store.migrate_vss_database(MIGRATIONS).await.unwrap();
+
+			// Put every pooled connection in the state of a connection to a demoted writer: alive,
+			// but refusing writes.
+			for conn in &store.pool.connections {
+				let conn = conn.lock().await;
+				conn.client.batch_execute("SET default_transaction_read_only = on").await.unwrap();
+			}
+
+			put_test_key(&store, "token", "store", "k1", None).await;
+		}
+
+		drop_database(POSTGRES_ENDPOINT, DEFAULT_DB, vss_db, NoTls).await.unwrap();
+	}
+
+	#[tokio::test]
+	async fn closes_unresponsive_connections() {
+		let vss_db = "closes_unresponsive_connections";
+		let _ = drop_database(POSTGRES_ENDPOINT, DEFAULT_DB, vss_db, NoTls).await;
+
+		{
+			let mut store =
+				PostgresPlaintextBackend::new(POSTGRES_ENDPOINT, DEFAULT_DB, vss_db).await.unwrap();
+			// Nothing listens here, so that replacing the connection fails.
+			store.pool.endpoint = "postgresql://postgres:postgres@localhost:1".to_string();
+			let mut conn = store.pool.connections[0].lock().await;
+
+			// Keep the connection busy, so that it doesn't answer the check in time.
+			let query = conn.client.batch_execute("SELECT pg_sleep(60)");
+			assert!(timeout(Duration::from_millis(100), query).await.is_err());
+
+			assert!(store.pool.ensure_connected(&mut conn).await.is_err());
+			timeout(Duration::from_secs(1), async {
+				while !conn.driver.is_finished() || !conn.client.is_closed() {
+					tokio::task::yield_now().await;
+				}
+			})
+			.await
+			.expect("The unresponsive connection should be closed");
+		}
+
+		// The server only notices that the connection is gone after the query, so stop it.
+		let conn = make_db_connection(POSTGRES_ENDPOINT, DEFAULT_DB, NoTls).await.unwrap();
+		let stmt = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1";
+		conn.client.execute(stmt, &[&vss_db]).await.unwrap();
+		drop_database(POSTGRES_ENDPOINT, DEFAULT_DB, vss_db, NoTls).await.unwrap();
 	}
 
 	#[tokio::test]
